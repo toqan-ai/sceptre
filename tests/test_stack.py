@@ -188,6 +188,32 @@ class TestStack(object):
                 obsolete="true",
             )
 
+    def test_init__non_boolean_skip_unchanged_value__raises_invalid_config_file_error(
+        self,
+    ):
+        with pytest.raises(InvalidConfigFileError):
+            Stack(
+                name="dev/stack/app",
+                project_code=sentinel.project_code,
+                template_handler_config=sentinel.template_handler_config,
+                template_bucket_name=sentinel.template_bucket_name,
+                template_key_prefix=sentinel.template_key_prefix,
+                required_version=sentinel.required_version,
+                region=sentinel.region,
+                external_name=sentinel.external_name,
+                skip_unchanged="true",
+            )
+
+    def test_init__skip_unchanged_is_false_by_default(self):
+        stack = Stack(
+            name="dev/stack/app",
+            project_code=sentinel.project_code,
+            template_handler_config=sentinel.template_handler_config,
+            region=sentinel.region,
+            external_name=sentinel.external_name,
+        )
+        assert stack.skip_unchanged is False
+
     @pytest.mark.parametrize(
         "parameters",
         [{"Dict": {"foo": "bar"}}, {"List": ["of", "stuff", {"including": "aDict"}]}],
@@ -268,7 +294,8 @@ class TestStack(object):
             "stack_timeout=sentinel.stack_timeout, "
             "stack_group_config={}, "
             "ignore=False, "
-            "obsolete=False"
+            "obsolete=False, "
+            "skip_unchanged=False"
             ")"
         )
 

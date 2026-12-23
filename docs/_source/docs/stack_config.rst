@@ -34,6 +34,7 @@ particular Stack. The available keys are listed below.
 -  `sceptre_role_session_duration`_ *(optional)*
 -  `sceptre_user_data`_ *(optional)*
 -  `sceptre_user_data_inheritance`_ *(optional)*
+-  `skip_unchanged`_ *(optional)*
 -  `stack_name`_ *(optional)*
 -  `stack_tags`_ *(optional)*
 -  `stack_tags_inheritance`_ *(optional)*
@@ -449,6 +450,62 @@ This configuration will override the default inheritance strategy of `sceptre_us
 The default value for this is ``override``.
 
 Valid values for this config are: ``merge``, or ``override``.
+
+skip_unchanged
+~~~~~~~~~~~~~~
+* Resolvable: No
+* Can be inherited from StackGroup: Yes
+* Inheritance strategy: Overrides parent if set
+
+This configuration should be set with a boolean value of ``True`` or ``False``. By default, this is
+set to ``False`` on all stacks.
+
+When ``skip_unchanged`` is ``True``, the ``update`` and ``launch`` commands compare the deployed
+stack with the local stack before they update it. If Sceptre finds no difference, it does not
+upload the template and makes no ``UpdateStack`` call for that stack. The hooks of the stack run in
+the two cases.
+
+Without this configuration, Sceptre makes an ``UpdateStack`` call for each stack, and CloudFormation
+answers "No updates are to be performed" for a stack that has no change. CloudFormation limits the
+rate of these calls. Thus a launch of many stacks, of which only some have a change, takes less time
+with ``skip_unchanged``.
+
+Sceptre compares these items:
+
+- The status of the stack. The status must be ``CREATE_COMPLETE``, ``UPDATE_COMPLETE``,
+  ``UPDATE_ROLLBACK_COMPLETE``, ``IMPORT_COMPLETE`` or ``IMPORT_ROLLBACK_COMPLETE``.
+- The stack tags, the notifications and the CloudFormation service role.
+- The parameters. A parameter that the Stack Config does not pass must have the default value of
+  the template.
+- The text of the template.
+
+When Sceptre cannot be sure that an ``UpdateStack`` call changes nothing, it makes the call. Thus a
+stack with one of these items always gets the call:
+
+- A ``NoEcho`` parameter, because CloudFormation does not return its value.
+- A template with a ``Transform`` section, the ``Fn::Transform`` function, a nested stack
+  (``AWS::CloudFormation::Stack``) or a module. The result of each of these can change although
+  the template did not change.
+- A template with a character that is not ASCII. CloudFormation can return ``?`` in place of such a
+  character, and then the text of the deployed template is not the same as the local text.
+- A change to the template that CloudFormation does not see as a change, for example a change to a
+  comment. Sceptre finds a difference in the text at each launch, until an update of the stack
+  stores the new template.
+
+For each stack that it does not skip, Sceptre logs the reason. The log gives the name of a
+parameter, but not its value.
+
+The comparison uses the ``DescribeStacks`` and ``GetTemplate`` actions of CloudFormation. If Sceptre
+has no permission for ``cloudformation:GetTemplate``, it makes the ``UpdateStack`` call for each
+stack.
+
+.. warning::
+   Sceptre does not read SSM Parameter Store for the comparison. CloudFormation reads the value of
+   an SSM parameter again at each stack update, for a template parameter with an
+   ``AWS::SSM::Parameter::Value<...>`` type and for an ``ssm`` dynamic reference that has no
+   version. With ``skip_unchanged``, a new value in SSM does not start an update of the stack. The
+   stack gets the new value at its next update. Set ``skip_unchanged: False`` on a stack that must
+   get the new value at each launch.
 
 stack_name
 ~~~~~~~~~~

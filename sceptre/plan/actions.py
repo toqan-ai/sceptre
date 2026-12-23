@@ -29,6 +29,7 @@ from sceptre.exceptions import (
 )
 from sceptre.helpers import extract_datetime_from_aws_response_headers
 from sceptre.hooks import add_stack_hooks, add_stack_hooks_with_aliases
+from sceptre.plan import unchanged
 from sceptre.stack import Stack
 from sceptre.stack_status import StackChangeSetStatus, StackStatus
 
@@ -58,6 +59,10 @@ class StackActions:
             self.stack.sceptre_role,
             self.stack.sceptre_role_session_duration,
         )
+        # The description of the Stack that launch() read, for a Stack that sets skip_unchanged.
+        # The update() call of that launch uses it for the comparison, so that a launch makes
+        # only one DescribeStacks call for the Stack.
+        self._launch_description: Optional[dict] = None
 
     @add_stack_hooks
     def create(self):
@@ -145,6 +150,15 @@ class StackActions:
                     {"DisableRollback": self.stack.disable_rollback}
                 )
 
+            if self.stack.skip_unchanged:
+                change = self._find_change(update_stack_kwargs)
+                if change is None:
+                    self.logger.info(
+                        "%s - No changes found. Update skipped.", self.stack.name
+                    )
+                    return StackStatus.COMPLETE
+                self.logger.info("%s - Update not skipped: %s", self.stack.name, change)
+
             update_stack_kwargs.update(self.stack.template.get_boto_call_parameter())
             update_stack_kwargs.update(self._get_role_arn())
             response = self.connection_manager.call(
@@ -208,7 +222,9 @@ class StackActions:
         self.logger.info(f"{self.stack.name} - Launching Stack")
 
         try:
-            existing_status = self._get_status()
+            existing_status = self._get_status(
+                keep_description=self.stack.skip_unchanged
+            )
         except StackDoesNotExistError:
             existing_status = "PENDING"
 
@@ -226,7 +242,11 @@ class StackActions:
             self.delete()
             status = self.create()
         elif existing_status.endswith("COMPLETE"):
-            status = self.update()
+            try:
+                status = self.update()
+            finally:
+                # A hook that fails stops update() before it uses the description.
+                self._launch_description = None
         elif existing_status.endswith("IN_PROGRESS"):
             self.logger.info(
                 "%s - Stack action is already in progress state and cannot "
@@ -858,15 +878,57 @@ class StackActions:
 
         return status
 
-    def _get_status(self):
+    def _get_status(self, keep_description: bool = False):
         try:
-            status = self.describe()["Stacks"][0]["StackStatus"]
+            stack = self.describe()["Stacks"][0]
         except botocore.exceptions.ClientError as exp:
             if exp.response["Error"]["Message"].endswith("does not exist"):
                 raise StackDoesNotExistError(exp.response["Error"]["Message"])
             else:
                 raise exp
-        return status
+        if keep_description:
+            self._launch_description = stack
+        return stack["StackStatus"]
+
+    def _find_change(self, update_stack_kwargs: dict) -> Optional[str]:
+        """
+        Compares the deployed Stack with the local Stack, for a Stack that sets
+        skip_unchanged.
+
+        :param update_stack_kwargs: The arguments of the UpdateStack call, without the template.
+        :returns: A description of the first difference, or None when an UpdateStack call cannot
+            change the Stack.
+        """
+        # Use the description of launch() only one time. An update() without a launch() reads
+        # the state of the Stack itself.
+        deployed_stack, self._launch_description = self._launch_description, None
+        template_body = self.stack.template.body
+        try:
+            if deployed_stack is None:
+                deployed_stack = self.describe()["Stacks"][0]
+
+            change = unchanged.find_config_change(
+                deployed_stack,
+                template_body,
+                update_stack_kwargs["Parameters"],
+                update_stack_kwargs["Tags"],
+                update_stack_kwargs["NotificationARNs"],
+                self.stack.cloudformation_service_role,
+            )
+            if change is not None:
+                return change
+
+            # GetTemplate is the only call to AWS that the comparison adds to a launch. It runs
+            # last, and only for a Stack that has no other difference.
+            return unchanged.find_template_change(
+                template_body, self._fetch_original_template_stage()
+            )
+        except botocore.exceptions.ClientError as exp:
+            # The comparison must not stop an update. When the cause of the error also stops
+            # the UpdateStack call, that call gives the error.
+            return "the deployed stack cannot be read ({})".format(
+                exp.response["Error"]["Code"]
+            )
 
     @staticmethod
     def _get_simplified_status(status):

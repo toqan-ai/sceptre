@@ -120,6 +120,10 @@ class Stack:
             also be deleted if the prune command is invoked or the --prune option is used with the
             launch command.
 
+    :param skip_unchanged: If True, the update and launch commands make no UpdateStack call
+            when the template, the parameters, the tags, the notifications and the CloudFormation
+            service role of the deployed stack are the same as the local ones.
+
     :param sceptre_role_session_duration: The session duration when Scetre assumes a role.\
            If not supplied, Sceptre uses default value (3600 seconds)
 
@@ -205,6 +209,7 @@ class Stack:
         iam_role_session_duration: Optional[int] = None,
         ignore=False,
         obsolete=False,
+        skip_unchanged=False,
         stack_group_config: dict = None,
         config: dict = None,
     ):
@@ -236,6 +241,7 @@ class Stack:
         )
         self.ignore = self._ensure_boolean("ignore", ignore)
         self.obsolete = self._ensure_boolean("obsolete", obsolete)
+        self.skip_unchanged = self._ensure_boolean("skip_unchanged", skip_unchanged)
 
         self._template = None
         self._connection_manager = None
@@ -347,7 +353,8 @@ class Stack:
             f"stack_timeout={self.stack_timeout}, "
             f"stack_group_config={self.stack_group_config}, "
             f"ignore={self.ignore}, "
-            f"obsolete={self.obsolete}"
+            f"obsolete={self.obsolete}, "
+            f"skip_unchanged={self.skip_unchanged}"
             ")"
         )
 

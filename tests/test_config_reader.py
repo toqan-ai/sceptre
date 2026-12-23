@@ -316,6 +316,7 @@ class TestConfigReader(object):
             template_key_prefix=None,
             ignore=False,
             obsolete=False,
+            skip_unchanged=False,
             stack_group_config={
                 "project_path": self.context.project_path,
                 "custom_key": "custom_value",
@@ -441,6 +442,40 @@ class TestConfigReader(object):
         config_reader = ConfigReader(self.context)
         all_stacks, command_stacks = config_reader.construct_stacks()
         assert list(all_stacks)[0].disable_rollback
+
+    def test_construct_stacks_with_skip_unchanged_in_stack_group_config(self):
+        project_path, config_dir = self.create_project()
+
+        stack_config = {
+            "region": "region",
+            "project_code": "project_code",
+            "template": {"path": "template.yaml"},
+        }
+        self.write_config(
+            os.path.join(config_dir, "config.yaml"), {"skip_unchanged": True}
+        )
+        self.write_config(os.path.join(config_dir, "A/inherits.yaml"), stack_config)
+        self.write_config(
+            os.path.join(config_dir, "A/overrides.yaml"),
+            {**stack_config, "skip_unchanged": False},
+        )
+        self.write_config(
+            os.path.join(config_dir, "A/B/config.yaml"), {"skip_unchanged": False}
+        )
+        self.write_config(os.path.join(config_dir, "A/B/inherits.yaml"), stack_config)
+
+        self.context.project_path = project_path
+        all_stacks, command_stacks = ConfigReader(self.context).construct_stacks()
+
+        assert {stack.name: stack.skip_unchanged for stack in all_stacks} == {
+            "A/inherits": True,
+            "A/overrides": False,
+            "A/B/inherits": False,
+        }
+        # The option is not a value of the user in the StackGroup config.
+        assert all(
+            "skip_unchanged" not in stack.stack_group_config for stack in all_stacks
+        )
 
     @pytest.mark.parametrize(
         "filepaths, del_key",

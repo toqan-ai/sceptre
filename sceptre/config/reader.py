@@ -82,6 +82,7 @@ CONFIG_MERGE_STRATEGIES = {
     "template_path": strategies.child_wins,
     "ignore": strategies.child_wins,
     "obsolete": strategies.child_wins,
+    "skip_unchanged": strategies.child_wins,
 }
 
 
@@ -666,6 +667,7 @@ class ConfigReader(object):
             stack_timeout=config.get("stack_timeout", 0),
             ignore=config.get("ignore", False),
             obsolete=config.get("obsolete", False),
+            skip_unchanged=config.get("skip_unchanged", False),
             stack_group_config=parsed_stack_group_config,
             config=config,
         )
