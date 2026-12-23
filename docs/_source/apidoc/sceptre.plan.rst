@@ -32,3 +32,11 @@ sceptre.plan.plan module
     :members:
     :undoc-members:
     :show-inheritance:
+
+sceptre.plan.unchanged module
+-----------------------------
+
+.. automodule:: sceptre.plan.unchanged
+    :members:
+    :undoc-members:
+    :show-inheritance:
