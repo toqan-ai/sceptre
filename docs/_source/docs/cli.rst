@@ -124,7 +124,7 @@ The ``--max-concurrency`` option is available for the following commands:
 * ``update`` - Limit concurrent stack updates
 
 .. note::
-   The concurrency limit applies within each dependency batch. Sceptre will still respect stack dependencies and process stacks in the correct order, but will limit the number of concurrent operations within each batch of independent stacks.
+   Sceptre starts a stack when all of the stacks it depends on have finished. It does not wait for unrelated stacks. If a stack needs another stack that it does not reference with ``!stack_output``, add that stack to its ``dependencies``.
 
 Command reference
 -----------------

@@ -1,4 +1,8 @@
-from unittest.mock import Mock, patch, MagicMock
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import Mock, patch
+
+import pytest
 
 from sceptre.plan.executor import SceptrePlanExecutor
 from sceptre.stack import Stack
@@ -93,21 +97,9 @@ class TestSceptrePlanExecutor:
         launch_order = [{self.stack1, self.stack2}]
         max_concurrency = 1
 
-        # Mock the context manager and its methods
-        mock_executor_instance = MagicMock()
-        mock_thread_pool.return_value.__enter__.return_value = mock_executor_instance
-        mock_thread_pool.return_value.__exit__.return_value = None
+        mock_thread_pool.side_effect = ThreadPoolExecutor
 
-        # Mock submit to return a future-like object
-        mock_future = MagicMock()
-        mock_future.result.return_value = (self.stack1, "SUCCESS")
-        mock_executor_instance.submit.return_value = mock_future
-
-        # Mock as_completed to return the futures
-        with patch(
-            "sceptre.plan.executor.as_completed",
-            return_value=[mock_future, mock_future],
-        ):
+        with patch("sceptre.plan.executor.StackActions"):
             executor = SceptrePlanExecutor(self.command, launch_order, max_concurrency)
             executor.execute()
 
@@ -131,3 +123,160 @@ class TestSceptrePlanExecutor:
 
         # Should use natural concurrency (3) since negative is treated as "no limit"
         assert executor.num_threads == 3
+
+
+class TestSceptrePlanExecutorOrder:
+    """Tests of the order in which execute() starts the stacks"""
+
+    TIMEOUT = 5
+
+    def setup_method(self, method):
+        self.vpc, self.ecs, self.bucket, self.service = (
+            self._stack(name) for name in ("vpc", "ecs", "bucket", "service")
+        )
+        self.actions = {}
+        self.started = []
+        self.finished = []
+        self.patcher = patch(
+            "sceptre.plan.executor.StackActions", side_effect=self._stack_actions
+        )
+        self.patcher.start()
+
+    def teardown_method(self, method):
+        self.patcher.stop()
+
+    def _stack(self, name):
+        stack = Mock(spec=Stack)
+        stack.name = name
+        return stack
+
+    def _stack_actions(self, stack):
+        def launch():
+            self.started.append(stack)
+            result = self.actions.get(stack, lambda: "complete")()
+            self.finished.append(stack)
+            return result
+
+        return Mock(launch=launch)
+
+    def _execute(self, launch_order, dependencies=None, max_concurrency=None):
+        return SceptrePlanExecutor(
+            "launch", launch_order, max_concurrency, dependencies
+        ).execute()
+
+    def test_stack_does_not_wait_for_unrelated_stack_of_earlier_batch(self):
+        service_finished = Event()
+        waits = []
+
+        def slow_bucket():
+            waits.append(service_finished.wait(self.TIMEOUT))
+            return "complete"
+
+        def service():
+            service_finished.set()
+            return "complete"
+
+        self.actions = {self.bucket: slow_bucket, self.service: service}
+
+        responses = self._execute(
+            [{self.vpc, self.bucket}, {self.service}],
+            {self.service: {self.vpc}},
+        )
+
+        assert waits == [True]
+        assert self.finished[-1] is self.bucket
+        assert responses == {
+            self.vpc: "complete",
+            self.bucket: "complete",
+            self.service: "complete",
+        }
+
+    def test_stack_waits_for_each_of_its_dependencies(self):
+        checks = []
+
+        def service():
+            checks.append({self.vpc, self.ecs} <= set(self.finished))
+            return "complete"
+
+        self.actions = {self.service: service}
+
+        self._execute(
+            [{self.vpc}, {self.ecs}, {self.service}],
+            {self.ecs: {self.vpc}, self.service: {self.vpc, self.ecs}},
+        )
+
+        assert checks == [True]
+        assert self.started == [self.vpc, self.ecs, self.service]
+
+    def test_dependents_of_failed_stack_still_start(self):
+        self.actions = {self.vpc: lambda: "failed"}
+
+        responses = self._execute([{self.vpc}, {self.ecs}], {self.ecs: {self.vpc}})
+
+        assert responses == {self.vpc: "failed", self.ecs: "complete"}
+
+    def test_error_stops_new_stacks_and_lets_running_stacks_finish(self):
+        vpc_raises = Event()
+
+        def vpc():
+            vpc_raises.set()
+            raise RuntimeError("vpc")
+
+        def bucket():
+            vpc_raises.wait(self.TIMEOUT)
+            return "complete"
+
+        self.actions = {self.vpc: vpc, self.bucket: bucket}
+
+        with pytest.raises(RuntimeError, match="vpc"):
+            self._execute(
+                [{self.vpc, self.bucket}, {self.ecs}, {self.service}],
+                {self.ecs: {self.vpc}, self.service: {self.ecs}},
+            )
+
+        assert self.finished == [self.bucket]
+        assert self.ecs not in self.started
+        assert self.service not in self.started
+
+    def test_error_stops_ready_stacks_that_wait_for_a_thread(self):
+        def raise_error():
+            raise RuntimeError("error")
+
+        stacks = {self.vpc, self.ecs, self.bucket, self.service}
+        self.actions = {stack: raise_error for stack in stacks}
+
+        with pytest.raises(RuntimeError, match="error"):
+            self._execute([stacks], {}, max_concurrency=1)
+
+        assert len(self.started) == 1
+
+    def test_without_dependencies_each_batch_waits_for_earlier_batches(self):
+        checks = []
+
+        def service():
+            checks.append({self.vpc, self.bucket} <= set(self.finished))
+            return "complete"
+
+        self.actions = {self.service: service}
+
+        self._execute([{self.vpc, self.bucket}, {self.service}])
+
+        assert checks == [True]
+
+    def test_dependency_outside_the_launch_order_is_ignored(self):
+        responses = self._execute([{self.service}], {self.service: {self.vpc}})
+
+        assert responses == {self.service: "complete"}
+
+    def test_max_concurrency_one_completes_all_stacks(self):
+        responses = self._execute(
+            [{self.vpc, self.bucket}, {self.ecs}, {self.service}],
+            {self.ecs: {self.vpc}, self.service: {self.ecs, self.bucket}},
+            max_concurrency=1,
+        )
+
+        assert set(responses) == {self.vpc, self.bucket, self.ecs, self.service}
+        assert self.started[-1] is self.service
+
+    def test_empty_launch_order(self):
+        assert self._execute([set()], {}) == {}
