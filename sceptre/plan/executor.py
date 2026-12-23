@@ -77,7 +77,9 @@ class SceptrePlanExecutor(object):
             running = set()
             while waiting or running:
                 ready = [stack for stack, pending in waiting.items() if not pending]
-                for stack in ready:
+                # Submit a Stack only when a thread is free. The pool runs each Stack in its queue,
+                # also after a different Stack raised an error.
+                for stack in ready[: self.num_threads - len(running)]:
                     del waiting[stack]
                     running.add(executor.submit(self._execute, stack, *args))
 

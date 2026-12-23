@@ -238,6 +238,18 @@ class TestSceptrePlanExecutorOrder:
         assert self.ecs not in self.started
         assert self.service not in self.started
 
+    def test_error_stops_ready_stacks_that_wait_for_a_thread(self):
+        def raise_error():
+            raise RuntimeError("error")
+
+        stacks = {self.vpc, self.ecs, self.bucket, self.service}
+        self.actions = {stack: raise_error for stack in stacks}
+
+        with pytest.raises(RuntimeError, match="error"):
+            self._execute([stacks], {}, max_concurrency=1)
+
+        assert len(self.started) == 1
+
     def test_without_dependencies_each_batch_waits_for_earlier_batches(self):
         checks = []
 
