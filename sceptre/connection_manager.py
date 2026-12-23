@@ -19,7 +19,11 @@ from typing import Optional, Dict, Tuple, Any, FrozenSet
 import boto3
 import deprecation
 from botocore.credentials import Credentials
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    EndpointConnectionError,
+)
 
 from sceptre.exceptions import InvalidAWSCredentialsError, RetryLimitExceededError
 from sceptre.helpers import mask_key, create_deprecated_alias_property
@@ -34,13 +38,16 @@ _EXPIRED_TOKEN_ERROR_CODES: FrozenSet[str] = frozenset(
 
 def _retry_boto_call(func):
     """
-    Retries a Boto3 call up to 30 times if request rate limits are hit.
+    Retries a Boto3 call up to 30 times if request rate limits are hit, or if the connection to
+    the endpoint drops (ConnectionClosedError, EndpointConnectionError). botocore retries those
+    too, but its standard retry mode stops once the client's retry quota is spent, which happens
+    under heavy throttling because Sceptre's threads share a client.
 
     Between each try we wait a random amount with a max of that time being 45 seconds.
     Specifically we are picking number between a ceiling (delay_cap) of 45 seconds and the last
     delay multiplied by 2.5, rounding to two decimal places.  You can read more
     here: https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
-    If rate limits are hit 30 times, _retry_boto_call raises a
+    If rate limits or dropped connections are hit 30 times, _retry_boto_call raises a
     sceptre.exceptions.RetryLimitExceededException.
 
     :param func: A function that uses boto calls
@@ -61,18 +68,23 @@ def _retry_boto_call(func):
             try:
                 return func(*args, **kwargs)
             except ClientError as e:
-                if e.response["Error"]["Code"] == "Throttling":
-                    logger.error("Request limit exceeded, pausing {}...".format(mdelay))
-                    time.sleep(mdelay)
-
-                    # Using De-correlated Jitter Algorithm
-                    # We are picking number between a ceiling (delay_cap) of 45 seconds and the
-                    # last delay multiplied by 2.5, rounding to two decimal places.
-                    mdelay = min(delay_cap, round((random.uniform(1, mdelay * 2.5)), 2))
-
-                    attempts += 1
-                else:
+                if e.response["Error"]["Code"] != "Throttling":
                     raise
+                logger.error("Request limit exceeded, pausing {}...".format(mdelay))
+            except (ConnectionClosedError, EndpointConnectionError) as e:
+                logger.error(
+                    "Connection to the endpoint failed ({}), pausing {}...".format(
+                        e, mdelay
+                    )
+                )
+            time.sleep(mdelay)
+
+            # Using De-correlated Jitter Algorithm
+            # We are picking number between a ceiling (delay_cap) of 45 seconds and the
+            # last delay multiplied by 2.5, rounding to two decimal places.
+            mdelay = min(delay_cap, round((random.uniform(1, mdelay * 2.5)), 2))
+
+            attempts += 1
         raise RetryLimitExceededError(
             "Exceeded request limit {0} times. Aborting.".format(max_retries)
         )
