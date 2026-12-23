@@ -2,7 +2,8 @@
 Integration tests for max_concurrency feature
 """
 
-from unittest.mock import Mock, patch, MagicMock
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 
 from sceptre.context import SceptreContext
 from sceptre.plan.plan import SceptrePlan
@@ -83,26 +84,17 @@ class TestMaxConcurrencyIntegration:
             mock_stack_graph_instance = Mock()
             mock_stack_graph.return_value = mock_stack_graph_instance
 
-            # Mock ThreadPoolExecutor
-            mock_executor_instance = MagicMock()
-            mock_thread_pool.return_value.__enter__.return_value = (
-                mock_executor_instance
+            mock_stack_graph_instance.filtered.return_value.dependencies_among.return_value = (
+                {}
             )
-            mock_thread_pool.return_value.__exit__.return_value = None
-
-            # Mock futures
-            mock_future = MagicMock()
-            mock_future.result.return_value = (self.stack1, "SUCCESS")
-            mock_executor_instance.submit.return_value = mock_future
+            mock_thread_pool.side_effect = ThreadPoolExecutor
 
             # Create and execute plan
             plan = SceptrePlan(context)
             plan.command = "launch"
             plan.launch_order = [{self.stack1, self.stack2, self.stack3}]
 
-            with patch(
-                "sceptre.plan.executor.as_completed", return_value=[mock_future] * 3
-            ):
+            with patch("sceptre.plan.executor.StackActions"):
                 plan._execute()
 
             # Verify ThreadPoolExecutor was created with max_workers=1 (our max_concurrency)

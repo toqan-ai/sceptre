@@ -8,7 +8,7 @@ acyclic graph of a Stack's dependencies.
 """
 
 import logging
-from typing import List
+from typing import Dict, Iterable, List, Set
 
 import networkx as nx
 from sceptre.exceptions import CircularDependenciesError
@@ -67,6 +67,27 @@ class StackGraph(object):
         other Stacks.
         """
         return self.graph.remove_node(stack)
+
+    def dependencies_among(self, stacks: Iterable[Stack]) -> Dict[Stack, Set[Stack]]:
+        """
+        Returns the dependencies between the given Stacks. The path between two of the given Stacks
+        can go through a Stack that is not one of them, such as an obsolete Stack that was removed
+        from a launch. Those two Stacks keep their order.
+
+        :param stacks: The Stacks to get the dependencies of.
+        :returns: For each given Stack, the given Stacks that must come before it.
+        """
+        stacks = set(stacks)
+        dependencies = {}
+        for stack in nx.topological_sort(self.graph):
+            dependencies[stack] = set()
+            for dependency in self.graph.predecessors(stack):
+                if dependency in stacks:
+                    dependencies[stack].add(dependency)
+                else:
+                    dependencies[stack] |= dependencies[dependency]
+
+        return {stack: dependencies[stack] for stack in dependencies if stack in stacks}
 
     def _generate_graph(self, stacks):
         """

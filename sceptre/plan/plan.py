@@ -56,9 +56,19 @@ class SceptrePlan(object):
     @require_resolved
     def _execute(self, *args):
         executor = SceptrePlanExecutor(
-            self.command, self.launch_order, max_concurrency=self.max_concurrency
+            self.command,
+            self.launch_order,
+            max_concurrency=self.max_concurrency,
+            dependencies=self._get_dependencies(),
         )
         return executor.execute(*args)
+
+    def _get_dependencies(self) -> Dict[Stack, Set[Stack]]:
+        if self.context.ignore_dependencies:
+            return {}
+
+        graph = self.graph.filtered(self.command_stacks, self.reverse)
+        return graph.dependencies_among(self)
 
     def _raise_no_launch_order_error(self):
         MAX_VALID_STACK_PATH_COUNT = 10
