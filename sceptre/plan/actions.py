@@ -23,6 +23,7 @@ from sceptre.connection_manager import ConnectionManager
 from sceptre.exceptions import (
     CannotUpdateFailedStackError,
     ProtectedStackError,
+    RetryLimitExceededError,
     StackDoesNotExistError,
     UnknownStackChangeSetStatusError,
     UnknownStackStatusError,
@@ -59,10 +60,6 @@ class StackActions:
             self.stack.sceptre_role,
             self.stack.sceptre_role_session_duration,
         )
-        # The description of the Stack that launch() read, for a Stack that sets skip_unchanged.
-        # The update() call of that launch uses it for the comparison, so that a launch makes
-        # only one DescribeStacks call for the Stack.
-        self._launch_description: Optional[dict] = None
 
     @add_stack_hooks
     def create(self):
@@ -222,9 +219,7 @@ class StackActions:
         self.logger.info(f"{self.stack.name} - Launching Stack")
 
         try:
-            existing_status = self._get_status(
-                keep_description=self.stack.skip_unchanged
-            )
+            existing_status = self._get_status()
         except StackDoesNotExistError:
             existing_status = "PENDING"
 
@@ -242,11 +237,7 @@ class StackActions:
             self.delete()
             status = self.create()
         elif existing_status.endswith("COMPLETE"):
-            try:
-                status = self.update()
-            finally:
-                # A hook that fails stops update() before it uses the description.
-                self._launch_description = None
+            status = self.update()
         elif existing_status.endswith("IN_PROGRESS"):
             self.logger.info(
                 "%s - Stack action is already in progress state and cannot "
@@ -878,17 +869,15 @@ class StackActions:
 
         return status
 
-    def _get_status(self, keep_description: bool = False):
+    def _get_status(self):
         try:
-            stack = self.describe()["Stacks"][0]
+            status = self.describe()["Stacks"][0]["StackStatus"]
         except botocore.exceptions.ClientError as exp:
             if exp.response["Error"]["Message"].endswith("does not exist"):
                 raise StackDoesNotExistError(exp.response["Error"]["Message"])
             else:
                 raise exp
-        if keep_description:
-            self._launch_description = stack
-        return stack["StackStatus"]
+        return status
 
     def _find_change(self, update_stack_kwargs: dict) -> Optional[str]:
         """
@@ -899,13 +888,12 @@ class StackActions:
         :returns: A description of the first difference, or None when an UpdateStack call cannot
             change the Stack.
         """
-        # Use the description of launch() only one time. An update() without a launch() reads
-        # the state of the Stack itself.
-        deployed_stack, self._launch_description = self._launch_description, None
         template_body = self.stack.template.body
         try:
-            if deployed_stack is None:
-                deployed_stack = self.describe()["Stacks"][0]
+            # Read the Stack here, after the hooks and the resolvers. Do not use the description
+            # that launch() read. It can be minutes old, and the comparison then does not see an
+            # update that a different process made in that time.
+            deployed_stack = self.describe()["Stacks"][0]
 
             change = unchanged.find_config_change(
                 deployed_stack,
@@ -918,8 +906,7 @@ class StackActions:
             if change is not None:
                 return change
 
-            # GetTemplate is the only call to AWS that the comparison adds to a launch. It runs
-            # last, and only for a Stack that has no other difference.
+            # GetTemplate runs last, and only for a Stack that has no other difference.
             return unchanged.find_template_change(
                 template_body, self._fetch_original_template_stage()
             )
@@ -929,6 +916,9 @@ class StackActions:
             return "the deployed stack cannot be read ({})".format(
                 exp.response["Error"]["Code"]
             )
+        except (botocore.exceptions.BotoCoreError, RetryLimitExceededError) as exp:
+            # A connection error, a timeout, or throttling that did not stop.
+            return "the deployed stack cannot be read ({})".format(type(exp).__name__)
 
     @staticmethod
     def _get_simplified_status(status):

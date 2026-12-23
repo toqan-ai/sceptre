@@ -483,11 +483,16 @@ When Sceptre cannot be sure that an ``UpdateStack`` call changes nothing, it mak
 stack with one of these items always gets the call:
 
 - A ``NoEcho`` parameter, because CloudFormation does not return its value.
-- A template with a ``Transform`` section, the ``Fn::Transform`` function, a nested stack
-  (``AWS::CloudFormation::Stack``) or a module. The result of each of these can change although
-  the template did not change.
+- A template with a ``Transform`` section, the ``Fn::Transform`` function, the ``Fn::GetAZs``
+  function, a nested stack (``AWS::CloudFormation::Stack``) or a module. The result of each of these
+  can change although the template did not change.
 - A template with a character that is not ASCII. CloudFormation can return ``?`` in place of such a
   character, and then the text of the deployed template is not the same as the local text.
+- A parameter value with a line break.
+- A parameter that the Stack Config does not pass, when the text of its default in the template is
+  not sure to be the value that CloudFormation uses. Examples are ``1.30``, ``010`` and ``Yes``
+  with no quotes, which a YAML parser reads as a number or a boolean. A default in quotes, an
+  integer such as ``5``, and ``true`` or ``false`` do not have this problem.
 - A change to the template that CloudFormation does not see as a change, for example a change to a
   comment. Sceptre finds a difference in the text at each launch, until an update of the stack
   stores the new template.
@@ -495,9 +500,15 @@ stack with one of these items always gets the call:
 For each stack that it does not skip, Sceptre logs the reason. The log gives the name of a
 parameter, but not its value.
 
-The comparison uses the ``DescribeStacks`` and ``GetTemplate`` actions of CloudFormation. If Sceptre
-has no permission for ``cloudformation:GetTemplate``, it makes the ``UpdateStack`` call for each
-stack.
+For the comparison, Sceptre makes one ``DescribeStacks`` call for each stack, and one
+``GetTemplate`` call for each stack that has no other difference. If one of these calls gives an
+error, Sceptre makes the ``UpdateStack`` call. An example is a role with no permission for
+``cloudformation:GetTemplate``: each stack then gets the ``UpdateStack`` call.
+
+.. note::
+   CloudFormation can return ``?`` in place of a character that is not ASCII in the deployed
+   template. Thus Sceptre does not find a change that only puts ``?`` in the place of such a
+   character.
 
 .. warning::
    Sceptre does not read SSM Parameter Store for the comparison. CloudFormation reads the value of

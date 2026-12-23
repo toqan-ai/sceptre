@@ -172,26 +172,78 @@ class TestFindConfigChange:
         assert find_config_change(role_arn=None) is None
 
     @pytest.mark.parametrize(
-        "resource",
+        "resource,part",
         [
             pytest.param(
                 "  Include:\n    Fn::Transform:\n      Name: AWS::Include\n",
+                "the Fn::Transform function",
                 id="Fn::Transform",
             ),
             pytest.param(
-                "  Include: !Transform {Name: AWS::Include}\n", id="!Transform"
+                "  Include: !Transform {Name: AWS::Include}\n",
+                "the Fn::Transform function",
+                id="!Transform",
             ),
             pytest.param(
-                "  Nested:\n    Type: AWS::CloudFormation::Stack\n", id="nested stack"
+                "  Nested:\n    Type: AWS::CloudFormation::Stack\n",
+                "a nested stack",
+                id="nested stack",
             ),
             pytest.param(
-                "  Module:\n    Type: My::Organization::Thing::MODULE\n", id="module"
+                '  Nested:\n    Type: "AWS::CloudFormation::\\x53tack"\n',
+                "a nested stack",
+                id="nested stack with an escape sequence in the type",
+            ),
+            pytest.param(
+                "  Module:\n    Type: My::Organization::Thing::MODULE\n",
+                "a module",
+                id="module",
+            ),
+            pytest.param(
+                "  Subnet:\n    Type: AWS::EC2::Subnet\n    Properties:\n"
+                '      AvailabilityZone: !Select [0, !GetAZs ""]\n',
+                "the Fn::GetAZs function",
+                id="!GetAZs",
+            ),
+            pytest.param(
+                "  Subnet:\n    Type: AWS::EC2::Subnet\n    Properties:\n"
+                '      AvailabilityZone:\n        Fn::Select: [0, {"Fn::GetAZs": ""}]\n',
+                "the Fn::GetAZs function",
+                id="Fn::GetAZs",
             ),
         ],
     )
-    def test_template_with_a_dynamic_marker__returns_a_change(self, resource):
+    def test_template_with_a_dynamic_part__returns_a_change(self, resource, part):
         change = find_config_change(template_body=TEMPLATE + resource)
-        assert change.startswith("the template contains '")
+        assert change == f"the template has {part}"
+
+    def test_template_with_a_dynamic_part_in_an_alias__returns_a_change(self):
+        template = (
+            TEMPLATE
+            + "  First: &nested\n    Type: AWS::CloudFormation::Stack\n"
+            + "  Second: *nested\n"
+        )
+        assert (
+            find_config_change(template_body=template)
+            == "the template has a nested stack"
+        )
+
+    def test_comment_with_the_name_of_a_dynamic_part__returns_none(self):
+        template = TEMPLATE + "# This is not an AWS::CloudFormation::Stack.\n"
+        assert find_config_change(template_body=template) is None
+
+    @pytest.mark.parametrize(
+        "old,new",
+        [
+            pytest.param("A topic", "A topic \u2014 for events", id="value"),
+            pytest.param("Resources:", "# Caf\u00e9\nResources:", id="comment"),
+        ],
+    )
+    def test_template_with_a_character_that_is_not_ascii__returns_a_change(
+        self, old, new
+    ):
+        change = find_config_change(template_body=TEMPLATE.replace(old, new))
+        assert change == "the template has a character that is not ASCII"
 
     def test_template_with_a_transform__returns_a_change(self):
         template = TEMPLATE + "Transform: AWS::Serverless-2016-10-31\n"
@@ -215,6 +267,22 @@ class TestFindConfigChange:
             pytest.param("---\nParameters: [unclosed\n", id="not YAML"),
             pytest.param("---\n- a\n- b\n", id="not a mapping"),
             pytest.param("", id="empty"),
+            pytest.param("---\nResources: {}\n---\nResources: {}\n", id="2 documents"),
+            pytest.param(
+                "---\nResources: {}\nParameters: {}\nResources: {}\n",
+                id="a key that occurs 2 times",
+            ),
+            pytest.param(
+                "---\nBase: &base {Resources: {}}\n<<: *base\n", id="a merge key"
+            ),
+            pytest.param(
+                "---\nParameters: text\nResources: {}\n",
+                id="parameters that are not a mapping",
+            ),
+            pytest.param(
+                "---\nParameters:\n  Name: {Type: String}\n  Name: {Type: String}\n",
+                id="a parameter that occurs 2 times",
+            ),
         ],
     )
     def test_template_that_cannot_be_read__returns_a_change(self, template):
@@ -258,6 +326,14 @@ class TestFindConfigChangeParameters:
             find_config_change(parameters=parameters)
             == "the parameter Size is different"
         )
+
+    @pytest.mark.parametrize("value", ["line 1\nline 2", "line 1\r\nline 2"])
+    def test_same_value_with_a_line_break__returns_a_change(self, value):
+        # botocore can give a line feed for a carriage return of the deployed value.
+        parameters = [{"ParameterKey": "Name", "ParameterValue": value}, PARAMETERS[1]]
+        stack = deployed_stack(Parameters=deployed_parameters(Name=value))
+        change = find_config_change(deployed_stack=stack, parameters=parameters)
+        assert change == "the parameter Name has a line break"
 
     def test_local_parameter_that_is_not_deployed__returns_a_change(self):
         stack = deployed_stack(Parameters=deployed_parameters(ImageTag=None))
@@ -313,6 +389,98 @@ class TestFindConfigChangeParameters:
         change = find_config_change(deployed_stack=stack)
         assert change == f"the parameter {key} does not have the default value"
 
+    @pytest.mark.parametrize(
+        "default",
+        [
+            pytest.param("5", id="integer"),
+            pytest.param("0", id="zero"),
+            pytest.param("-5", id="negative integer"),
+            pytest.param("123456789012345", id="integer with 15 digits"),
+            pytest.param("true", id="boolean true"),
+            pytest.param("false", id="boolean false"),
+            pytest.param("a-name", id="plain text"),
+            pytest.param("10.0.0.0/16", id="plain text that starts with a number"),
+            pytest.param("1.2.3", id="version"),
+            pytest.param("/aws/service/ami/latest", id="path"),
+            pytest.param('"010"', id="quoted octal number"),
+            pytest.param("'1.30'", id="quoted decimal number"),
+            pytest.param('"Yes"', id="quoted boolean"),
+            pytest.param('""', id="quoted empty text"),
+            pytest.param('"~"', id="quoted null"),
+        ],
+    )
+    def test_default_whose_text_is_its_value__compares_the_text(self, default):
+        template = TEMPLATE.replace("Default: 5\n", f"Default: {default}\n")
+        value = default.strip("\"'")
+        stack = deployed_stack(Parameters=deployed_parameters(Size=value))
+        assert find_config_change(deployed_stack=stack, template_body=template) is None
+
+        stack = deployed_stack(Parameters=deployed_parameters(Size=value + "x"))
+        change = find_config_change(deployed_stack=stack, template_body=template)
+        assert change == "the parameter Size does not have the default value"
+
+    @pytest.mark.parametrize(
+        "default",
+        [
+            pytest.param("010", id="octal number"),
+            pytest.param("0x1F", id="hexadecimal number"),
+            pytest.param("0o17", id="octal number of YAML 1.2"),
+            pytest.param("+5", id="integer with a plus sign"),
+            pytest.param("1_000", id="integer with an underscore"),
+            pytest.param("1234567890123456", id="integer with 16 digits"),
+            pytest.param("-0", id="negative zero"),
+            pytest.param("1.30", id="decimal number"),
+            pytest.param("1.0", id="decimal number that is an integer"),
+            pytest.param(".5", id="decimal number without a zero"),
+            pytest.param("1e3", id="number with an exponent"),
+            pytest.param("1:30", id="number in base 60"),
+            pytest.param(".inf", id="infinity"),
+            pytest.param("Yes", id="yes"),
+            pytest.param("no", id="no"),
+            pytest.param("On", id="on"),
+            pytest.param("y", id="y"),
+            pytest.param("True", id="boolean with an uppercase letter"),
+            pytest.param("FALSE", id="boolean in uppercase letters"),
+            pytest.param("~", id="null sign"),
+            pytest.param("null", id="null"),
+            pytest.param("2012-10-17", id="date"),
+            pytest.param("!!str 010", id="number with a string tag"),
+            pytest.param("!Ref Name", id="function"),
+        ],
+    )
+    def test_default_whose_text_is_not_sure_to_be_its_value__returns_a_change(
+        self, default
+    ):
+        # The config passed the text of the default before, and does not pass the
+        # parameter now. CloudFormation then uses the value that its own parser
+        # reads, which can be different from the text.
+        template = TEMPLATE.replace("Default: 5\n", f"Default: {default}\n")
+        value = default.split(" ")[-1]
+        stack = deployed_stack(Parameters=deployed_parameters(Size=value))
+        change = find_config_change(deployed_stack=stack, template_body=template)
+        assert change == "the parameter Size does not have the default value"
+
+    def test_default_without_a_value__returns_a_change(self):
+        template = TEMPLATE.replace("Default: 5\n", "Default:\n")
+        stack = deployed_stack(Parameters=deployed_parameters(Size=""))
+        change = find_config_change(deployed_stack=stack, template_body=template)
+        assert change == "the parameter Size does not have the default value"
+
+    def test_default_with_a_line_break__returns_a_change(self):
+        template = TEMPLATE.replace(
+            "Default: 5\n", "Default: |\n      line 1\n      line 2\n"
+        )
+        stack = deployed_stack(Parameters=deployed_parameters(Size="line 1\nline 2\n"))
+        change = find_config_change(deployed_stack=stack, template_body=template)
+        assert change == "the parameter Size does not have the default value"
+
+    def test_declaration_that_is_not_a_mapping__returns_a_change(self):
+        template = TEMPLATE.replace(
+            "  Size:\n    Type: Number\n    Default: 5\n", "  Size: 5\n"
+        )
+        change = find_config_change(template_body=template)
+        assert change == "the parameter Size does not have the default value"
+
     def test_parameter_that_is_not_passed_and_has_no_default__returns_a_change(self):
         parameters = [PARAMETERS[1]]
         change = find_config_change(parameters=parameters)
@@ -336,8 +504,24 @@ class TestFindConfigChangeParameters:
         change = find_config_change(deployed_stack=stack)
         assert change == "the parameter Zones does not have the default value"
 
-    def test_parameter_that_is_not_a_list__compares_the_spaces(self):
-        template = TEMPLATE.replace("CommaDelimitedList", "String")
+    @pytest.mark.parametrize(
+        "parameter_type", ["List<String>", "List<Number>", "List<AWS::EC2::Subnet::Id>"]
+    )
+    def test_list_type__ignores_the_spaces(self, parameter_type):
+        template = TEMPLATE.replace("CommaDelimitedList", parameter_type)
+        assert find_config_change(template_body=template) is None
+
+    @pytest.mark.parametrize(
+        "parameter_type",
+        [
+            "String",
+            # The value of this type is the name of an SSM parameter and not a list.
+            "AWS::SSM::Parameter::Value<List<String>>",
+            "AWS::SSM::Parameter::Value<CommaDelimitedList>",
+        ],
+    )
+    def test_type_that_is_not_a_list__compares_the_spaces(self, parameter_type):
+        template = TEMPLATE.replace("CommaDelimitedList", parameter_type)
         change = find_config_change(template_body=template)
         assert change == "the parameter Zones does not have the default value"
 
@@ -371,20 +555,6 @@ class TestFindTemplateChange:
     def test_different_template__returns_a_change(self, deployed):
         change = unchanged.find_template_change(TEMPLATE, deployed)
         assert change == "the template is different"
-
-    def test_template_with_a_character_that_is_not_ascii__gives_the_cause(self):
-        # CloudFormation returned "?" for the dash in the description.
-        local = TEMPLATE.replace("A topic", "A topic \u2014 for events")
-        deployed = TEMPLATE.replace("A topic", "A topic ? for events")
-        change = unchanged.find_template_change(local, deployed)
-        assert change == (
-            "the template is different. It has a character that is not ASCII, "
-            "which CloudFormation can return as '?'"
-        )
-
-    def test_same_template_with_a_character_that_is_not_ascii__returns_none(self):
-        template = TEMPLATE.replace("A topic", "A topic \u2014 for events")
-        assert unchanged.find_template_change(template, template) is None
 
     def test_no_deployed_template__returns_a_change(self):
         change = unchanged.find_template_change(TEMPLATE, None)
