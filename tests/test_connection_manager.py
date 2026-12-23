@@ -10,7 +10,11 @@ from deprecation import fail_if_not_removed
 from freezegun import freeze_time
 
 from boto3.session import Session
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    EndpointConnectionError,
+)
 
 from sceptre.connection_manager import (
     ConnectionManager,
@@ -1269,6 +1273,44 @@ class TestRetry:
             _retry_boto_call(mock_func)()
         assert e.value.response["Error"]["Code"] == 500
         assert e.value.response["Error"]["Message"] == "Boom!"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ConnectionClosedError(
+                endpoint_url="https://cloudformation.eu-west-1.amazonaws.com/"
+            ),
+            EndpointConnectionError(
+                endpoint_url="https://cloudformation.eu-west-1.amazonaws.com/"
+            ),
+        ],
+    )
+    @patch("sceptre.connection_manager.time.sleep")
+    def test_retry_boto_call_pauses_when_the_connection_drops(self, mock_sleep, error):
+        mock_func = Mock()
+        mock_func.side_effect = [error, sentinel.response]
+        # The attribute function.__name__ is required by the decorator @wraps.
+        mock_func.__name__ = "mock_func"
+
+        response = _retry_boto_call(mock_func)()
+
+        assert response == sentinel.response
+        mock_sleep.assert_called_once_with(1)
+
+    @patch("sceptre.connection_manager.time.sleep")
+    def test_retry_boto_call_raises_retry_limit_exceeded_when_the_connection_keeps_dropping(
+        self, mock_sleep
+    ):
+        mock_func = Mock()
+        mock_func.side_effect = ConnectionClosedError(
+            endpoint_url="https://cloudformation.eu-west-1.amazonaws.com/"
+        )
+        # The attribute function.__name__ is required by the decorator @wraps.
+        mock_func.__name__ = "mock_func"
+
+        with pytest.raises(RetryLimitExceededError):
+            _retry_boto_call(mock_func)()
+        assert mock_func.call_count == 29
 
     @patch("sceptre.connection_manager.time.sleep")
     def test_retry_boto_call_raises_retry_limit_exceeded_exception(self, mock_sleep):
